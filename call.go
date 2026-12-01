@@ -95,19 +95,22 @@ func Call[Req, Resp any](c *Client, channel string, req Req, timeout time.Durati
 	// message; without this, the request could race ahead of the
 	// subscriber and the reply would be lost.
 	if _, err := pubsub.Receive(ctx); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if callTimedOut(ctx, err) {
 			return zero, ErrCallTimeout
 		}
 		return zero, fmt.Errorf("subscribe to reply channel: %w", err)
 	}
 
 	if err := c.redis.LPush(ctx, channel, envBytes).Err(); err != nil {
+		if callTimedOut(ctx, err) {
+			return zero, ErrCallTimeout
+		}
 		return zero, fmt.Errorf("LPUSH request: %w", err)
 	}
 
 	msg, err := pubsub.ReceiveMessage(ctx)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if callTimedOut(ctx, err) {
 			return zero, ErrCallTimeout
 		}
 		return zero, fmt.Errorf("ReceiveMessage: %w", err)
@@ -126,6 +129,13 @@ func Call[Req, Resp any](c *Client, channel string, req Req, timeout time.Durati
 		return zero, fmt.Errorf("decode response: %w", err)
 	}
 	return resp, nil
+}
+
+// callTimedOut reports whether a call failed because its deadline passed.
+// The socket deadline go-redis derives from ctx can fire before ctx itself
+// reports DeadlineExceeded, leaving a bare i/o timeout.
+func callTimedOut(ctx context.Context, err error) bool {
+	return isTimeoutError(err) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
 // CallHandlerOption configures a CallHandler.

@@ -65,19 +65,22 @@ func CallMethod[Req, Resp any](c *Client, channel, method string, req Req, timeo
 	defer pubsub.Close()
 
 	if _, err := pubsub.Receive(ctx); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if callTimedOut(ctx, err) {
 			return zero, ErrCallTimeout
 		}
 		return zero, fmt.Errorf("subscribe to reply channel: %w", err)
 	}
 
 	if err := c.redis.LPush(ctx, channel, envBytes).Err(); err != nil {
+		if callTimedOut(ctx, err) {
+			return zero, ErrCallTimeout
+		}
 		return zero, fmt.Errorf("LPUSH request: %w", err)
 	}
 
 	msg, err := pubsub.ReceiveMessage(ctx)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if callTimedOut(ctx, err) {
 			return zero, ErrCallTimeout
 		}
 		return zero, fmt.Errorf("ReceiveMessage: %w", err)
