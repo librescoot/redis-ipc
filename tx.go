@@ -13,6 +13,7 @@ type Tx struct {
 	ctx     context.Context
 	pipe    redis.Pipeliner
 	commits []func()
+	pubs    []*HashPublisher
 }
 
 // NewTx creates a new transaction using the client's context.
@@ -40,6 +41,7 @@ func (tx *Tx) HashSetManyIfChanged(hp *HashPublisher, fields map[string]any) []s
 	commit, changed := hp.queueSetManyIfChanged(tx.ctx, tx.pipe, fields)
 	if commit != nil {
 		tx.commits = append(tx.commits, commit)
+		tx.pubs = append(tx.pubs, hp)
 	}
 	return changed
 }
@@ -66,7 +68,12 @@ func (tx *Tx) StreamAdd(sp *StreamPublisher, values map[string]any) {
 
 // Exec executes all queued operations atomically via MULTI/EXEC.
 // On success, applies deferred cache updates. On failure, the cache is unchanged.
+// It first waits for writes already queued on the involved HashPublishers, so
+// the transaction lands after them.
 func (tx *Tx) Exec() error {
+	for _, hp := range tx.pubs {
+		hp.flush()
+	}
 	if _, err := tx.pipe.Exec(tx.ctx); err != nil {
 		return err
 	}

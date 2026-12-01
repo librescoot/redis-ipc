@@ -1,6 +1,8 @@
 package redis_ipc
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1352,5 +1354,53 @@ func TestHashPublisherPublishesByDefault(t *testing.T) {
 				t.Errorf("%s published nothing, want %q", tc.name, tc.want)
 			}
 		})
+	}
+}
+
+// Back-to-back async writes to one field must land in call order: a Delete
+// overtaken by its Set leaves a stale field behind.
+func TestHashPublisherAsyncWritesKeepOrder(t *testing.T) {
+	port := reconnectRedis(t)
+	client, err := New(WithAddress("127.0.0.1"), WithPort(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	pub := client.NewHashPublisher("test:order")
+
+	const trials = 500
+	for i := 0; i < trials; i++ {
+		inhibitor := fmt.Sprintf("inhibitor-%d", i)
+		if err := pub.Set(inhibitor, "held"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.Delete(inhibitor); err != nil {
+			t.Fatal(err)
+		}
+		value := fmt.Sprintf("value-%d", i)
+		if err := pub.Set(value, "old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.Set(value, "new", NoPublish()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client.asyncWg.Wait()
+
+	got, err := pub.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale, old int
+	for field, value := range got {
+		switch {
+		case strings.HasPrefix(field, "inhibitor-"):
+			stale++
+		case value != "new":
+			old++
+		}
+	}
+	if stale > 0 || old > 0 || len(got) != trials {
+		t.Fatalf("%d stale deleted fields, %d fields with an overwritten value, %d fields total (want 0, 0, %d)", stale, old, len(got), trials)
 	}
 }

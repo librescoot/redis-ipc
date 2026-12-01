@@ -36,28 +36,49 @@ func Sync() SetOption {
 	return func(c *setConfig) { c.sync = true }
 }
 
+// hashWriteTimeout bounds one queued HashPublisher write, so a write stuck on
+// an unreachable server holds up the writes behind it for a bounded time.
+const hashWriteTimeout = 5 * time.Second
+
 // HashPublisher provides atomic HSET + PUBLISH with change detection.
 // This matches the Librescoot pattern where:
 // - State is stored in a Redis hash
 // - Changes are notified via pub/sub with the field name as payload
 // - Consumers fetch the value using HGET
+//
+// Writes from one publisher reach Redis in call order, whether async or
+// Sync(): every write goes through a single per-publisher queue.
 type HashPublisher struct {
-	client   *Client
-	hash     string
-	channel  string
+	client  *Client
+	hash    string
+	channel string
+
+	mu sync.Mutex
+	// previous mirrors the values this publisher has queued, for change
+	// detection. It is updated when a write is queued, in queue order; a
+	// failed write drops the fields it touched rather than restoring older
+	// values, which a later queued write may already have replaced.
 	previous map[string]string
-	mu       sync.Mutex
+	writes   []*hashWrite
+	writing  bool
+}
+
+// hashWrite is one queued pipeline. A nil queue func is a barrier.
+type hashWrite struct {
+	name  string
+	tx    bool
+	queue func(ctx context.Context, pipe redis.Pipeliner)
+	// fields are dropped from the cache if the write fails; all drops the
+	// whole cache.
+	fields []string
+	all    bool
+	done   chan error // nil for async writes
 }
 
 // NewHashPublisher creates a publisher for a hash.
 // By convention, the channel name equals the hash name.
 func (c *Client) NewHashPublisher(hash string) *HashPublisher {
-	return &HashPublisher{
-		client:   c,
-		hash:     hash,
-		channel:  hash,
-		previous: make(map[string]string),
-	}
+	return c.NewHashPublisherWithChannel(hash, hash)
 }
 
 // NewHashPublisherWithChannel creates a publisher with a custom channel name.
@@ -70,28 +91,136 @@ func (c *Client) NewHashPublisherWithChannel(hash, channel string) *HashPublishe
 	}
 }
 
-// revertCache restores a single field to its previous value after a failed write.
-func (hp *HashPublisher) revertCache(field, prev string, hadPrev bool) {
-	hp.mu.Lock()
-	if hadPrev {
-		hp.previous[field] = prev
-	} else {
-		delete(hp.previous, field)
+// enqueueLocked queues w behind all earlier writes and starts the writer if
+// it is idle. hp.mu must be held, so that the caller's cache update and the
+// queue position are taken together. With wait set, the returned channel
+// yields the write's result.
+func (hp *HashPublisher) enqueueLocked(w *hashWrite, wait bool) <-chan error {
+	if wait {
+		w.done = make(chan error, 1)
 	}
-	hp.mu.Unlock()
+	hp.writes = append(hp.writes, w)
+	if !hp.writing {
+		hp.writing = true
+		hp.client.asyncWg.Add(1)
+		go hp.drain()
+	}
+	return w.done
 }
 
-// revertCacheMany restores multiple fields to their previous values after a failed write.
-func (hp *HashPublisher) revertCacheMany(snapshot map[string]string, fields map[string]any) {
-	hp.mu.Lock()
-	for field := range fields {
-		if prev, ok := snapshot[field]; ok {
-			hp.previous[field] = prev
-		} else {
-			delete(hp.previous, field)
+func waitWrite(done <-chan error) error {
+	if done == nil {
+		return nil
+	}
+	return <-done
+}
+
+// drain runs queued writes one at a time and exits when the queue is empty.
+func (hp *HashPublisher) drain() {
+	defer hp.client.asyncWg.Done()
+	for {
+		hp.mu.Lock()
+		if len(hp.writes) == 0 {
+			hp.writes = nil
+			hp.writing = false
+			hp.mu.Unlock()
+			return
+		}
+		w := hp.writes[0]
+		hp.writes[0] = nil
+		hp.writes = hp.writes[1:]
+		hp.mu.Unlock()
+
+		err := hp.exec(w)
+		if err != nil && w.done == nil && hp.client.ctx.Err() != nil {
+			// The client is closing and Redis is failing: give up on the
+			// backlog instead of timing out each write in turn.
+			hp.abandon(err)
 		}
 	}
+}
+
+func (hp *HashPublisher) exec(w *hashWrite) error {
+	if w.queue == nil {
+		hp.finish(w, nil)
+		return nil
+	}
+	// Async writes outlive the client context so they can complete during
+	// Close.
+	base := context.Background()
+	if w.done != nil {
+		base = hp.client.Context()
+	}
+	ctx, cancel := context.WithTimeout(base, hashWriteTimeout)
+	defer cancel()
+	var pipe redis.Pipeliner
+	if w.tx {
+		pipe = hp.client.redis.TxPipeline()
+	} else {
+		pipe = hp.client.redis.Pipeline()
+	}
+	w.queue(ctx, pipe)
+	_, err := pipe.Exec(ctx)
+	if err != nil && w.done == nil {
+		hp.client.opts.logger.Error("async "+w.name+" failed", "hash", hp.hash, "error", err)
+	}
+	hp.finish(w, err)
+	return err
+}
+
+// finish drops the cache entries of a failed write and reports its result.
+func (hp *HashPublisher) finish(w *hashWrite, err error) {
+	if err != nil {
+		hp.mu.Lock()
+		if w.all {
+			hp.previous = make(map[string]string)
+		}
+		for _, field := range w.fields {
+			delete(hp.previous, field)
+		}
+		hp.mu.Unlock()
+	}
+	if w.done != nil {
+		w.done <- err
+	}
+}
+
+// abandon fails every queued write with err.
+func (hp *HashPublisher) abandon(err error) {
+	hp.mu.Lock()
+	pending := hp.writes
+	hp.writes = nil
 	hp.mu.Unlock()
+	if len(pending) > 0 {
+		hp.client.opts.logger.Error("dropping queued writes on close", "hash", hp.hash, "count", len(pending), "error", err)
+	}
+	for _, w := range pending {
+		hp.finish(w, err)
+	}
+}
+
+// flush waits until every write queued before it has run.
+func (hp *HashPublisher) flush() {
+	hp.mu.Lock()
+	done := hp.enqueueLocked(&hashWrite{}, true)
+	hp.mu.Unlock()
+	<-done
+}
+
+func newSetConfig(opts []SetOption) *setConfig {
+	cfg := defaultSetConfig()
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	return cfg
+}
+
+func fieldNames[V any](fields map[string]V) []string {
+	names := make([]string, 0, len(fields))
+	for field := range fields {
+		names = append(names, field)
+	}
+	return names
 }
 
 // Set atomically sets a hash field and publishes the field name.
@@ -99,72 +228,50 @@ func (hp *HashPublisher) revertCacheMany(snapshot map[string]string, fields map[
 // Use Sync() option to wait for Redis confirmation.
 // Use NoPublish() to skip publishing.
 func (hp *HashPublisher) Set(field string, value any, opts ...SetOption) error {
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
+	cfg := newSetConfig(opts)
 	strVal := stringify(value)
 
-	// Update local cache optimistically, saving previous for rollback
 	hp.mu.Lock()
-	prev, hadPrev := hp.previous[field]
 	hp.previous[field] = strVal
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "Set",
+		fields: []string{field},
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.HSet(ctx, hp.hash, field, strVal)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, field)
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	pipe.HSet(ctx, hp.hash, field, strVal)
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, field)
-	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.revertCache(field, prev, hadPrev)
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.revertCache(field, prev, hadPrev)
-			hp.client.opts.logger.Error("async Set failed", "hash", hp.hash, "field", field, "error", err)
-		}
-	}()
-	return nil
+	return waitWrite(done)
 }
 
 // SetIfChanged atomically sets a hash field and publishes only if the value changed.
-// Returns true if the value was changed and published.
+// Returns true if the value was changed and published. It waits for Redis.
 func (hp *HashPublisher) SetIfChanged(field string, value any) (bool, error) {
 	strVal := stringify(value)
 
 	hp.mu.Lock()
-	prev, hasPrev := hp.previous[field]
-	hp.mu.Unlock()
-
-	if hasPrev && prev == strVal {
+	if prev, ok := hp.previous[field]; ok && prev == strVal {
+		hp.mu.Unlock()
 		return false, nil
 	}
+	hp.previous[field] = strVal
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "SetIfChanged",
+		fields: []string{field},
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.HSet(ctx, hp.hash, field, strVal)
+			pipe.Publish(ctx, hp.channel, field)
+		},
+	}, true)
+	hp.mu.Unlock()
 
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	pipe.HSet(ctx, hp.hash, field, strVal)
-	pipe.Publish(ctx, hp.channel, field)
-	_, err := pipe.Exec(ctx)
-
-	if err == nil {
-		hp.mu.Lock()
-		hp.previous[field] = strVal
-		hp.mu.Unlock()
+	if err := <-done; err != nil {
+		return false, err
 	}
-
-	return err == nil, err
+	return true, nil
 }
 
 // SetMany atomically sets multiple fields and publishes each one.
@@ -175,52 +282,27 @@ func (hp *HashPublisher) SetMany(fields map[string]any, opts ...SetOption) error
 	if len(fields) == 0 {
 		return nil
 	}
+	cfg := newSetConfig(opts)
+	stringified := stringifyFields(fields)
 
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	// Snapshot previous values for rollback
 	hp.mu.Lock()
-	snapshot := make(map[string]string, len(fields))
-	for field := range fields {
-		if prev, ok := hp.previous[field]; ok {
-			snapshot[field] = prev
-		}
+	for field, value := range stringified {
+		hp.previous[field] = value
 	}
-	for field, value := range fields {
-		hp.previous[field] = stringify(value)
-	}
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "SetMany",
+		fields: fieldNames(stringified),
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			queueHSet(ctx, pipe, hp.hash, stringified)
+			if cfg.publish {
+				for field := range stringified {
+					pipe.Publish(ctx, hp.channel, field)
+				}
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	queueHSet(ctx, pipe, hp.hash, fields)
-	if cfg.publish {
-		for field := range fields {
-			pipe.Publish(ctx, hp.channel, field)
-		}
-	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.revertCacheMany(snapshot, fields)
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.revertCacheMany(snapshot, fields)
-			hp.client.opts.logger.Error("async SetMany failed", "hash", hp.hash, "error", err)
-		}
-	}()
-	return nil
+	return waitWrite(done)
 }
 
 // SetManyPublishOne sets multiple fields but publishes only a single notification.
@@ -232,50 +314,33 @@ func (hp *HashPublisher) SetManyPublishOne(fields map[string]any, notification s
 	if len(fields) == 0 {
 		return nil
 	}
+	cfg := newSetConfig(opts)
+	stringified := stringifyFields(fields)
 
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	// Snapshot previous values for rollback
 	hp.mu.Lock()
-	snapshot := make(map[string]string, len(fields))
-	for field := range fields {
-		if prev, ok := hp.previous[field]; ok {
-			snapshot[field] = prev
-		}
+	for field, value := range stringified {
+		hp.previous[field] = value
 	}
-	for field, value := range fields {
-		hp.previous[field] = stringify(value)
-	}
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "SetManyPublishOne",
+		fields: fieldNames(stringified),
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			queueHSet(ctx, pipe, hp.hash, stringified)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, notification)
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
+	return waitWrite(done)
+}
 
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	queueHSet(ctx, pipe, hp.hash, fields)
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, notification)
+func stringifyFields(fields map[string]any) map[string]string {
+	out := make(map[string]string, len(fields))
+	for field, value := range fields {
+		out[field] = stringify(value)
 	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.revertCacheMany(snapshot, fields)
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.revertCacheMany(snapshot, fields)
-			hp.client.opts.logger.Error("async SetManyPublishOne failed", "hash", hp.hash, "error", err)
-		}
-	}()
-	return nil
+	return out
 }
 
 // queueHSet queues one HSET carrying every field. A batch costs a single Redis
@@ -293,106 +358,67 @@ func queueHSet[V any](ctx context.Context, pipe redis.Pipeliner, hash string, fi
 }
 
 // SetManyIfChanged atomically sets multiple fields, publishing only changed ones.
-// Returns the list of fields that were actually changed.
+// Returns the list of fields that were actually changed. It waits for Redis.
 func (hp *HashPublisher) SetManyIfChanged(fields map[string]any) ([]string, error) {
 	if len(fields) == 0 {
 		return nil, nil
 	}
+	stringified := stringifyFields(fields)
 
 	hp.mu.Lock()
-	changed := make(map[string]string)
-	for field, value := range fields {
-		strVal := stringify(value)
-		if prev, ok := hp.previous[field]; !ok || prev != strVal {
-			changed[field] = strVal
+	var changed []string
+	for field, value := range stringified {
+		if prev, ok := hp.previous[field]; !ok || prev != value {
+			changed = append(changed, field)
 		}
 	}
-	hp.mu.Unlock()
-
 	if len(changed) == 0 {
+		hp.mu.Unlock()
 		return nil, nil
 	}
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-
-	// Set all fields (even unchanged, for consistency)
-	queueHSet(ctx, pipe, hp.hash, fields)
-
-	// Only publish changed fields
-	for field := range changed {
-		pipe.Publish(ctx, hp.channel, field)
+	for field, value := range stringified {
+		hp.previous[field] = value
 	}
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "SetManyIfChanged",
+		fields: fieldNames(stringified),
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			// Set all fields (even unchanged, for consistency)
+			queueHSet(ctx, pipe, hp.hash, stringified)
+			for _, field := range changed {
+				pipe.Publish(ctx, hp.channel, field)
+			}
+		},
+	}, true)
+	hp.mu.Unlock()
 
-	_, err := pipe.Exec(ctx)
-
-	if err == nil {
-		hp.mu.Lock()
-		for field, value := range fields {
-			hp.previous[field] = stringify(value)
-		}
-		hp.mu.Unlock()
-	}
-
-	changedFields := make([]string, 0, len(changed))
-	for field := range changed {
-		changedFields = append(changedFields, field)
-	}
-
-	return changedFields, err
+	return changed, <-done
 }
 
 // SetWithTimestamp atomically sets a field, its timestamp, and publishes.
 // By default, this is async (fire-and-forget). Use Sync() for confirmation.
 // Use NoPublish() to skip publishing.
 func (hp *HashPublisher) SetWithTimestamp(field string, value any, opts ...SetOption) error {
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
+	cfg := newSetConfig(opts)
 	strVal := stringify(value)
 	tsField := field + ":timestamp"
 	ts := time.Now().UTC().Format(time.RFC3339)
 
-	// Snapshot previous values for rollback
 	hp.mu.Lock()
-	prevVal, hadVal := hp.previous[field]
-	prevTs, hadTs := hp.previous[tsField]
 	hp.previous[field] = strVal
 	hp.previous[tsField] = ts
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "SetWithTimestamp",
+		fields: []string{field, tsField},
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.HSet(ctx, hp.hash, field, strVal, tsField, ts)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, field)
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
-
-	revert := func() {
-		hp.revertCache(field, prevVal, hadVal)
-		hp.revertCache(tsField, prevTs, hadTs)
-	}
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	pipe.HSet(ctx, hp.hash, field, strVal, tsField, ts)
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, field)
-	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			revert()
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			revert()
-			hp.client.opts.logger.Error("async SetWithTimestamp failed", "hash", hp.hash, "field", field, "error", err)
-		}
-	}()
-	return nil
+	return waitWrite(done)
 }
 
 // Get retrieves a field value from the hash.
@@ -420,42 +446,22 @@ func (hp *HashPublisher) Channel() string {
 // Use NoPublish() to skip publishing — useful when retiring a field that
 // no consumer should be woken for.
 func (hp *HashPublisher) Delete(field string, opts ...SetOption) error {
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
+	cfg := newSetConfig(opts)
 
-	// Snapshot previous value for rollback
 	hp.mu.Lock()
-	prev, hadPrev := hp.previous[field]
 	delete(hp.previous, field)
+	done := hp.enqueueLocked(&hashWrite{
+		name:   "Delete",
+		fields: []string{field},
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.HDel(ctx, hp.hash, field)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, field)
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
-	pipe.HDel(ctx, hp.hash, field)
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, field)
-	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.revertCache(field, prev, hadPrev)
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.revertCache(field, prev, hadPrev)
-			hp.client.opts.logger.Error("async Delete failed", "hash", hp.hash, "field", field, "error", err)
-		}
-	}()
-	return nil
+	return waitWrite(done)
 }
 
 // Clear deletes the entire hash and publishes "cleared" in one MULTI/EXEC
@@ -463,46 +469,23 @@ func (hp *HashPublisher) Delete(field string, opts ...SetOption) error {
 // By default, this is async (fire-and-forget). Use Sync() for confirmation.
 // Use NoPublish() to skip publishing.
 func (hp *HashPublisher) Clear(opts ...SetOption) error {
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
+	cfg := newSetConfig(opts)
 
-	// Snapshot previous cache for rollback
 	hp.mu.Lock()
-	snapshot := hp.previous
 	hp.previous = make(map[string]string)
+	done := hp.enqueueLocked(&hashWrite{
+		name: "Clear",
+		tx:   true,
+		all:  true,
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.Del(ctx, hp.hash)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, "cleared")
+			}
+		},
+	}, cfg.sync)
 	hp.mu.Unlock()
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.TxPipeline()
-	pipe.Del(ctx, hp.hash)
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, "cleared")
-	}
-
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.mu.Lock()
-			hp.previous = snapshot
-			hp.mu.Unlock()
-		}
-		return err
-	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.mu.Lock()
-			hp.previous = snapshot
-			hp.mu.Unlock()
-			hp.client.opts.logger.Error("async Clear failed", "hash", hp.hash, "error", err)
-		}
-	}()
-	return nil
+	return waitWrite(done)
 }
 
 // ReplaceAll deletes all fields and sets new ones in one MULTI/EXEC
@@ -511,55 +494,32 @@ func (hp *HashPublisher) Clear(opts ...SetOption) error {
 // By default, this is async (fire-and-forget). Use Sync() for confirmation.
 // Use NoPublish() to skip publishing.
 func (hp *HashPublisher) ReplaceAll(fields map[string]any, opts ...SetOption) error {
-	cfg := defaultSetConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	// Snapshot previous cache for rollback
-	hp.mu.Lock()
-	snapshot := hp.previous
-	hp.previous = make(map[string]string)
-	for field, value := range fields {
-		hp.previous[field] = stringify(value)
-	}
-	hp.mu.Unlock()
-
-	ctx := hp.client.Context()
-	pipe := hp.client.redis.TxPipeline()
-	pipe.Del(ctx, hp.hash)
-
+	cfg := newSetConfig(opts)
+	stringified := stringifyFields(fields)
 	notification := "cleared"
-	if len(fields) > 0 {
-		queueHSet(ctx, pipe, hp.hash, fields)
+	if len(stringified) > 0 {
 		notification = "replaced"
 	}
-	if cfg.publish {
-		pipe.Publish(ctx, hp.channel, notification)
-	}
 
-	if cfg.sync {
-		_, err := pipe.Exec(ctx)
-		if err != nil {
-			hp.mu.Lock()
-			hp.previous = snapshot
-			hp.mu.Unlock()
-		}
-		return err
+	hp.mu.Lock()
+	hp.previous = make(map[string]string, len(stringified))
+	for field, value := range stringified {
+		hp.previous[field] = value
 	}
-
-	// Async: fire and forget
-	hp.client.asyncWg.Add(1)
-	go func() {
-		defer hp.client.asyncWg.Done()
-		if _, err := pipe.Exec(context.Background()); err != nil {
-			hp.mu.Lock()
-			hp.previous = snapshot
-			hp.mu.Unlock()
-			hp.client.opts.logger.Error("async ReplaceAll failed", "hash", hp.hash, "error", err)
-		}
-	}()
-	return nil
+	done := hp.enqueueLocked(&hashWrite{
+		name: "ReplaceAll",
+		tx:   true,
+		all:  true,
+		queue: func(ctx context.Context, pipe redis.Pipeliner) {
+			pipe.Del(ctx, hp.hash)
+			queueHSet(ctx, pipe, hp.hash, stringified)
+			if cfg.publish {
+				pipe.Publish(ctx, hp.channel, notification)
+			}
+		},
+	}, cfg.sync)
+	hp.mu.Unlock()
+	return waitWrite(done)
 }
 
 // HashWatcher subscribes to a channel and fetches hash values on notification.
