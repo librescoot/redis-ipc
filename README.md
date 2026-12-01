@@ -11,7 +11,7 @@ Part of the [Librescoot](https://librescoot.org/) open-source platform.
 - **Connection Callbacks**: React to connect/disconnect events
 - **Context-Free API**: Uses client's internal context by default
 - **Graceful Shutdown**: Wait for handlers to complete
-- **Hash State Pattern**: Atomic HSET + PUBLISH with change detection
+- **Hash State Pattern**: HSET + PUBLISH with ordered writes and change detection
 - **Fault Set Management**: Redis SET with pub/sub notifications
 - **Stream Publishing**: XADD with configurable max length
 - **Stream Consumption**: XREAD with optional consumer groups
@@ -118,6 +118,7 @@ if errors.Is(err, ipc.ErrCallTimeout) {
 Behaviour notes:
 - Request envelopes carry a deadline; servers drop requests whose deadline has already passed (caller already gave up).
 - If no server is registered, the request sits in the list. When a server starts, it picks the request up — but if its deadline has expired, it's dropped without a reply. The caller hits `ErrCallTimeout`.
+- A call that runs out of time returns `ErrCallTimeout` from any step, including when the Redis socket deadline expires before the context reports it.
 - `Stop()` waits for in-flight handlers to finish before returning.
 
 ### CallServer: many methods, one channel
@@ -157,7 +158,7 @@ vehicle := client.NewHashPublisher("vehicle")
 // Or with a custom channel name
 vehicle := client.NewHashPublisherWithChannel("vehicle", "state")
 
-// Set field and publish atomically
+// Set field, then publish its name
 vehicle.Set("state", "ready")
 
 // Only publish if value changed
@@ -180,7 +181,7 @@ vehicle.Delete("old-field")
 // Clear entire hash
 vehicle.Clear()
 
-// Atomic replace: DEL + HMSET + PUBLISH
+// Atomic replace: DEL + HSET + PUBLISH in one MULTI/EXEC
 vehicle.ReplaceAll(map[string]any{
     "state": "ready",
     "speed": 0,
@@ -199,6 +200,13 @@ vehicle.SetManyPublishOne(map[string]any{
     "lon": "13.405",
 }, "location")  // Publishes only "location", not each field
 ```
+
+Write ordering and errors:
+- Each `HashPublisher` sends its writes through one queue, so they reach Redis in call order whether they are async or `Sync()`. A `Sync()` write waits for every write queued before it. Separate publishers for the same hash have separate queues with no ordering between them; reuse one publisher, for example via `client.Hash(name)`.
+- Async writes return immediately and log failures. Each write, async or not, has a 5-second deadline.
+- `Close` waits for queued async writes. If a write fails while the client is closing, the rest of that publisher's queue is dropped.
+- `Set`, `SetMany` and the other field writes send HSET and PUBLISH in one pipeline, so a subscriber that reads the field after the notification sees the new value. `ReplaceAll` and `Clear` run in MULTI/EXEC, so no other client sees the hash between DEL and HSET.
+- `SetIfChanged` and `SetManyIfChanged` always wait for Redis. They compare against a cache of the values this publisher has written; a failed write drops its fields from the cache, so the next call writes them again. The cache is dropped when the client connects to a restarted Redis server (a new `run_id`). Changes made to the hash by other clients, or a `FLUSHALL`, are not detected.
 
 ### HashWatcher
 
@@ -357,7 +365,7 @@ consumer.Start(">")
 
 ## Transaction Builder
 
-`Tx` combines operations from `HashPublisher`, `FaultSet`, and `StreamPublisher` into a single atomic MULTI/EXEC pipeline. Hash caches are only updated after a successful `Exec`.
+`Tx` combines operations from `HashPublisher`, `FaultSet`, and `StreamPublisher` into a single atomic MULTI/EXEC pipeline. Hash caches are only updated after a successful `Exec`. `Exec` first waits for writes already queued on the involved `HashPublisher`s, so the transaction lands after them.
 
 ```go
 battery := client.NewHashPublisher("battery:0")
@@ -534,7 +542,7 @@ if len(changed) > 0 {
 When you need to atomically clear and repopulate a hash (e.g., inhibitor lists):
 
 ```go
-// Atomic: DEL + HMSET + PUBLISH in one transaction
+// Atomic: DEL + HSET + PUBLISH in one MULTI/EXEC transaction
 pub.ReplaceAll(map[string]any{
     "inhibitor1": "reason1",
     "inhibitor2": "reason2",
