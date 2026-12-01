@@ -59,8 +59,19 @@ type HashPublisher struct {
 	// failed write drops the fields it touched rather than restoring older
 	// values, which a later queued write may already have replaced.
 	previous map[string]string
+	epoch    uint64
 	writes   []*hashWrite
 	writing  bool
+}
+
+// lock takes hp.mu, first dropping the cache if the client has connected to
+// a new Redis instance since the cache was last used.
+func (hp *HashPublisher) lock() {
+	hp.mu.Lock()
+	if epoch := hp.client.cacheEpoch.Load(); epoch != hp.epoch {
+		hp.previous = make(map[string]string)
+		hp.epoch = epoch
+	}
 }
 
 // hashWrite is one queued pipeline. A nil queue func is a barrier.
@@ -88,6 +99,7 @@ func (c *Client) NewHashPublisherWithChannel(hash, channel string) *HashPublishe
 		hash:     hash,
 		channel:  channel,
 		previous: make(map[string]string),
+		epoch:    c.cacheEpoch.Load(),
 	}
 }
 
@@ -119,7 +131,7 @@ func waitWrite(done <-chan error) error {
 func (hp *HashPublisher) drain() {
 	defer hp.client.asyncWg.Done()
 	for {
-		hp.mu.Lock()
+		hp.lock()
 		if len(hp.writes) == 0 {
 			hp.writes = nil
 			hp.writing = false
@@ -171,7 +183,7 @@ func (hp *HashPublisher) exec(w *hashWrite) error {
 // finish drops the cache entries of a failed write and reports its result.
 func (hp *HashPublisher) finish(w *hashWrite, err error) {
 	if err != nil {
-		hp.mu.Lock()
+		hp.lock()
 		if w.all {
 			hp.previous = make(map[string]string)
 		}
@@ -187,7 +199,7 @@ func (hp *HashPublisher) finish(w *hashWrite, err error) {
 
 // abandon fails every queued write with err.
 func (hp *HashPublisher) abandon(err error) {
-	hp.mu.Lock()
+	hp.lock()
 	pending := hp.writes
 	hp.writes = nil
 	hp.mu.Unlock()
@@ -201,7 +213,7 @@ func (hp *HashPublisher) abandon(err error) {
 
 // flush waits until every write queued before it has run.
 func (hp *HashPublisher) flush() {
-	hp.mu.Lock()
+	hp.lock()
 	done := hp.enqueueLocked(&hashWrite{}, true)
 	hp.mu.Unlock()
 	<-done
@@ -231,7 +243,7 @@ func (hp *HashPublisher) Set(field string, value any, opts ...SetOption) error {
 	cfg := newSetConfig(opts)
 	strVal := stringify(value)
 
-	hp.mu.Lock()
+	hp.lock()
 	hp.previous[field] = strVal
 	done := hp.enqueueLocked(&hashWrite{
 		name:   "Set",
@@ -252,7 +264,7 @@ func (hp *HashPublisher) Set(field string, value any, opts ...SetOption) error {
 func (hp *HashPublisher) SetIfChanged(field string, value any) (bool, error) {
 	strVal := stringify(value)
 
-	hp.mu.Lock()
+	hp.lock()
 	if prev, ok := hp.previous[field]; ok && prev == strVal {
 		hp.mu.Unlock()
 		return false, nil
@@ -285,7 +297,7 @@ func (hp *HashPublisher) SetMany(fields map[string]any, opts ...SetOption) error
 	cfg := newSetConfig(opts)
 	stringified := stringifyFields(fields)
 
-	hp.mu.Lock()
+	hp.lock()
 	for field, value := range stringified {
 		hp.previous[field] = value
 	}
@@ -317,7 +329,7 @@ func (hp *HashPublisher) SetManyPublishOne(fields map[string]any, notification s
 	cfg := newSetConfig(opts)
 	stringified := stringifyFields(fields)
 
-	hp.mu.Lock()
+	hp.lock()
 	for field, value := range stringified {
 		hp.previous[field] = value
 	}
@@ -365,7 +377,7 @@ func (hp *HashPublisher) SetManyIfChanged(fields map[string]any) ([]string, erro
 	}
 	stringified := stringifyFields(fields)
 
-	hp.mu.Lock()
+	hp.lock()
 	var changed []string
 	for field, value := range stringified {
 		if prev, ok := hp.previous[field]; !ok || prev != value {
@@ -404,7 +416,7 @@ func (hp *HashPublisher) SetWithTimestamp(field string, value any, opts ...SetOp
 	tsField := field + ":timestamp"
 	ts := time.Now().UTC().Format(time.RFC3339)
 
-	hp.mu.Lock()
+	hp.lock()
 	hp.previous[field] = strVal
 	hp.previous[tsField] = ts
 	done := hp.enqueueLocked(&hashWrite{
@@ -448,7 +460,7 @@ func (hp *HashPublisher) Channel() string {
 func (hp *HashPublisher) Delete(field string, opts ...SetOption) error {
 	cfg := newSetConfig(opts)
 
-	hp.mu.Lock()
+	hp.lock()
 	delete(hp.previous, field)
 	done := hp.enqueueLocked(&hashWrite{
 		name:   "Delete",
@@ -471,7 +483,7 @@ func (hp *HashPublisher) Delete(field string, opts ...SetOption) error {
 func (hp *HashPublisher) Clear(opts ...SetOption) error {
 	cfg := newSetConfig(opts)
 
-	hp.mu.Lock()
+	hp.lock()
 	hp.previous = make(map[string]string)
 	done := hp.enqueueLocked(&hashWrite{
 		name: "Clear",
@@ -501,7 +513,7 @@ func (hp *HashPublisher) ReplaceAll(fields map[string]any, opts ...SetOption) er
 		notification = "replaced"
 	}
 
-	hp.mu.Lock()
+	hp.lock()
 	hp.previous = make(map[string]string, len(stringified))
 	for field, value := range stringified {
 		hp.previous[field] = value
@@ -954,7 +966,7 @@ func (hp *HashPublisher) queueSetManyIfChanged(ctx context.Context, pipe redis.P
 		stringified[field] = stringify(value)
 	}
 
-	hp.mu.Lock()
+	hp.lock()
 	var changedFields []string
 	for field, strVal := range stringified {
 		if prev, ok := hp.previous[field]; !ok || prev != strVal {
@@ -969,7 +981,7 @@ func (hp *HashPublisher) queueSetManyIfChanged(ctx context.Context, pipe redis.P
 	}
 
 	commit := func() {
-		hp.mu.Lock()
+		hp.lock()
 		for field, strVal := range stringified {
 			hp.previous[field] = strVal
 		}

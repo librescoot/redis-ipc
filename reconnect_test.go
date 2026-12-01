@@ -14,6 +14,14 @@ import (
 
 func reconnectRedis(t *testing.T) int {
 	t.Helper()
+	port, _ := restartableRedis(t)
+	return port
+}
+
+// restartableRedis starts a private redis-server and returns its port and a
+// function that replaces it with a fresh, empty instance on the same port.
+func restartableRedis(t *testing.T) (int, func()) {
+	t.Helper()
 	if _, err := exec.LookPath("redis-server"); err != nil {
 		t.Skip("redis-server not installed")
 	}
@@ -23,22 +31,28 @@ func reconnectRedis(t *testing.T) int {
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	cmd := exec.Command("redis-server", "--bind", "127.0.0.1", "--port", strconv.Itoa(port), "--save", "", "--appendonly", "no", "--dir", t.TempDir())
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	if !waitFor(t, 5*time.Second, func() bool {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
-		if err != nil {
-			return false
+	dir := t.TempDir()
+	var cmd *exec.Cmd
+	start := func() {
+		cmd = exec.Command("redis-server", "--bind", "127.0.0.1", "--port", strconv.Itoa(port), "--save", "", "--appendonly", "no", "--dir", dir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
 		}
-		_ = conn.Close()
-		return true
-	}) {
-		t.Fatal("redis-server did not start")
+		if !waitFor(t, 5*time.Second, func() bool {
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 100*time.Millisecond)
+			if err != nil {
+				return false
+			}
+			_ = conn.Close()
+			return true
+		}) {
+			t.Fatal("redis-server did not start")
+		}
 	}
-	return port
+	stop := func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+	start()
+	t.Cleanup(func() { stop() })
+	return port, func() { stop(); start() }
 }
 
 func TestReconnectDeliversNotificationsAfterSnapshot(t *testing.T) {
@@ -241,5 +255,55 @@ func TestHashWatchersResyncAfterPubsubReconnect(t *testing.T) {
 	}
 	if !waitFor(t, 3*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return got["state"] == "live" }) {
 		t.Fatal("live notification missing after reconnect")
+	}
+}
+
+// Change detection must not trust values cached against a Redis instance
+// that has since been replaced and lost them.
+func TestSetIfChangedAfterRedisRestart(t *testing.T) {
+	port, restart := restartableRedis(t)
+	client, err := New(WithAddress("127.0.0.1"), WithPort(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	pub := client.NewHashPublisher("restart:test")
+
+	if changed, err := pub.SetIfChanged("g", "x"); err != nil || !changed {
+		t.Fatalf("first SetIfChanged = %v, %v", changed, err)
+	}
+	if _, err := pub.SetManyIfChanged(map[string]any{"m": "y"}); err != nil {
+		t.Fatal(err)
+	}
+	tx := client.NewTx()
+	tx.HashSetManyIfChanged(pub, map[string]any{"t": "z"})
+	if err := tx.Exec(); err != nil {
+		t.Fatal(err)
+	}
+
+	restart()
+	if !waitFor(t, 5*time.Second, func() bool { return client.Ping() == nil }) {
+		t.Fatal("client did not reconnect")
+	}
+
+	if changed, err := pub.SetIfChanged("g", "x"); err != nil || !changed {
+		t.Fatalf("SetIfChanged after restart = %v, %v; want true", changed, err)
+	}
+	if changed, err := pub.SetManyIfChanged(map[string]any{"m": "y"}); err != nil || len(changed) != 1 {
+		t.Fatalf("SetManyIfChanged after restart = %v, %v; want [m]", changed, err)
+	}
+	tx = client.NewTx()
+	if changed := tx.HashSetManyIfChanged(pub, map[string]any{"t": "z"}); len(changed) != 1 {
+		t.Fatalf("Tx changed fields after restart = %v; want [t]", changed)
+	}
+	if err := tx.Exec(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := pub.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["g"] != "x" || got["m"] != "y" || got["t"] != "z" {
+		t.Fatalf("hash after restart = %v", got)
 	}
 }

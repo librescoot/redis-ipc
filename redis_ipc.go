@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -195,6 +196,12 @@ type Client struct {
 	connMu    sync.RWMutex
 	hashPubs  sync.Map // cached HashPublisher instances
 
+	// cacheEpoch advances when the server instance changes; HashPublishers
+	// drop their change-detection caches when they see a new epoch.
+	cacheEpoch atomic.Uint64
+	serverMu   sync.Mutex
+	runID      string
+
 	// Shared connections. Every channel subscription in the process
 	// rides one pub/sub connection, every queue consumer one BRPOP
 	// loop. See mux.go.
@@ -219,9 +226,15 @@ func New(opts ...Option) (*Client, error) {
 		MaxRetries:  o.maxRetries,
 	}
 
+	var c *Client
+	redisOpts.OnConnect = func(ctx context.Context, cn *redis.Conn) error {
+		c.noteServer(ctx, cn)
+		return nil
+	}
+
 	rc := redis.NewClient(redisOpts)
 
-	c := &Client{
+	c = &Client{
 		opts:   o,
 		redis:  rc,
 		ctx:    ctx,
@@ -242,6 +255,35 @@ func New(opts ...Option) (*Client, error) {
 	go c.monitorConnection()
 
 	return c, nil
+}
+
+// noteServer runs on every new connection, including reconnects after a
+// Redis restart. A different run_id means a new server instance that has
+// lost the values the publishers' caches describe.
+func (c *Client) noteServer(ctx context.Context, cn *redis.Conn) {
+	info, err := cn.Info(ctx, "server").Result()
+	runID := ""
+	if err == nil {
+		runID = infoField(info, "run_id")
+	}
+
+	c.serverMu.Lock()
+	defer c.serverMu.Unlock()
+	if runID == "" || (c.runID != "" && runID != c.runID) {
+		c.cacheEpoch.Add(1)
+	}
+	if runID != "" {
+		c.runID = runID
+	}
+}
+
+func infoField(info, key string) string {
+	for _, line := range strings.Split(info, "\n") {
+		if value, ok := strings.CutPrefix(line, key+":"); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func (c *Client) setConnected(connected bool) {
