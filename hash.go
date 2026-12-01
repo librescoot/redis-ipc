@@ -458,7 +458,8 @@ func (hp *HashPublisher) Delete(field string, opts ...SetOption) error {
 	return nil
 }
 
-// Clear deletes the entire hash and publishes "cleared".
+// Clear deletes the entire hash and publishes "cleared" in one MULTI/EXEC
+// transaction.
 // By default, this is async (fire-and-forget). Use Sync() for confirmation.
 // Use NoPublish() to skip publishing.
 func (hp *HashPublisher) Clear(opts ...SetOption) error {
@@ -474,7 +475,7 @@ func (hp *HashPublisher) Clear(opts ...SetOption) error {
 	hp.mu.Unlock()
 
 	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
+	pipe := hp.client.redis.TxPipeline()
 	pipe.Del(ctx, hp.hash)
 	if cfg.publish {
 		pipe.Publish(ctx, hp.channel, "cleared")
@@ -504,8 +505,8 @@ func (hp *HashPublisher) Clear(opts ...SetOption) error {
 	return nil
 }
 
-// ReplaceAll atomically deletes all fields and sets new ones.
-// This solves the race condition in DEL + HMSET + PUBLISH patterns.
+// ReplaceAll deletes all fields and sets new ones in one MULTI/EXEC
+// transaction, so no client observes the hash empty or half-written.
 // Publishes "replaced", or "cleared" if fields is nil or empty.
 // By default, this is async (fire-and-forget). Use Sync() for confirmation.
 // Use NoPublish() to skip publishing.
@@ -525,7 +526,7 @@ func (hp *HashPublisher) ReplaceAll(fields map[string]any, opts ...SetOption) er
 	hp.mu.Unlock()
 
 	ctx := hp.client.Context()
-	pipe := hp.client.redis.Pipeline()
+	pipe := hp.client.redis.TxPipeline()
 	pipe.Del(ctx, hp.hash)
 
 	notification := "cleared"
