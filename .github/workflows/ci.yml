@@ -14,3 +14,4 @@ jobs:
     uses: librescoot/.github/.github/workflows/go-ci.yml@main
     with:
       redis: true
+      lint: true
