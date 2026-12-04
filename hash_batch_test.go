@@ -40,18 +40,22 @@ func TestSetManyIsOneHSET(t *testing.T) {
 	pub := client.NewHashPublisher(hash)
 	fields := map[string]any{"a": 1, "b": "two", "c": 3.5, "d": true, "e": "x"}
 
-	for name, call := range map[string]func() error{
-		"SetMany":           func() error { return pub.SetMany(fields, Sync()) },
-		"SetManyPublishOne": func() error { return pub.SetManyPublishOne(fields, "n", Sync()) },
-		"ReplaceAll":        func() error { return pub.ReplaceAll(fields, Sync()) },
-		"SetWithTimestamp":  func() error { return pub.SetWithTimestamp("a", 1, Sync()) },
+	// In this order: ReplaceAll would drop the timestamp checked below.
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"SetMany", func() error { return pub.SetMany(fields, Sync()) }},
+		{"SetManyPublishOne", func() error { return pub.SetManyPublishOne(fields, "n", Sync()) }},
+		{"ReplaceAll", func() error { return pub.ReplaceAll(fields, Sync()) }},
+		{"SetWithTimestamp", func() error { return pub.SetWithTimestamp("a", 1, Sync()) }},
 	} {
 		before := hsetCalls(t, client)
-		if err := call(); err != nil {
-			t.Fatalf("%s: %v", name, err)
+		if err := tc.call(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
 		}
 		if got := hsetCalls(t, client) - before; got != 1 {
-			t.Errorf("%s issued %d HSET commands, want 1", name, got)
+			t.Errorf("%s issued %d HSET commands, want 1", tc.name, got)
 		}
 	}
 	got, err := client.redis.HGetAll(context.Background(), hash).Result()
