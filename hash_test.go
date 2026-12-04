@@ -1058,6 +1058,34 @@ func TestOnFieldTyped(t *testing.T) {
 	_, _ = client.Del(hash)
 }
 
+// A service may still write while it shuts down. Run with -race: the write
+// starting a publisher's writer must not race with Close waiting for writers.
+func TestAsyncSetDuringClose(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		client, err := New(WithAddress("localhost"))
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		hash := fmt.Sprintf("test:close-race:%d", i)
+		pub := client.NewHashPublisher(hash)
+		written := make(chan struct{})
+		go func() {
+			defer close(written)
+			_ = pub.Set("state", "closing")
+		}()
+		_ = client.CloseWithTimeout(time.Second)
+		<-written
+	}
+	client, err := New(WithAddress("localhost"))
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer client.Close()
+	for i := 0; i < 200; i++ {
+		_, _ = client.Del(fmt.Sprintf("test:close-race:%d", i))
+	}
+}
+
 func TestAsyncSetCompletesBeforeClose(t *testing.T) {
 	client, err := New(WithAddress("localhost"))
 	if err != nil {
@@ -1385,7 +1413,7 @@ func TestHashPublisherAsyncWritesKeepOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	client.asyncWg.Wait()
+	<-client.async.wait()
 
 	got, err := pub.GetAll()
 	if err != nil {

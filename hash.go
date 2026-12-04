@@ -114,7 +114,7 @@ func (hp *HashPublisher) enqueueLocked(w *hashWrite, wait bool) <-chan error {
 	hp.writes = append(hp.writes, w)
 	if !hp.writing {
 		hp.writing = true
-		hp.client.asyncWg.Add(1)
+		hp.client.async.add()
 		go hp.drain()
 	}
 	return w.done
@@ -129,7 +129,7 @@ func waitWrite(done <-chan error) error {
 
 // drain runs queued writes one at a time and exits when the queue is empty.
 func (hp *HashPublisher) drain() {
-	defer hp.client.asyncWg.Done()
+	defer hp.client.async.done()
 	for {
 		hp.lock()
 		if len(hp.writes) == 0 {

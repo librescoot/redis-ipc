@@ -184,6 +184,45 @@ func (o *options) configureHealthChecks() {
 	o.pubsubCheckInterval = 30 * time.Second
 }
 
+// asyncGroup counts fire-and-forget goroutines. Unlike a sync.WaitGroup it
+// may gain members while Close waits on it: a service can still issue an
+// async write during shutdown, and a WaitGroup forbids Add racing with Wait.
+type asyncGroup struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n returns to zero
+}
+
+func (g *asyncGroup) add() {
+	g.mu.Lock()
+	if g.n == 0 {
+		g.idle = make(chan struct{})
+	}
+	g.n++
+	g.mu.Unlock()
+}
+
+func (g *asyncGroup) done() {
+	g.mu.Lock()
+	g.n--
+	if g.n == 0 {
+		close(g.idle)
+	}
+	g.mu.Unlock()
+}
+
+// wait returns a channel that is closed once no goroutine is running.
+func (g *asyncGroup) wait() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.n == 0 {
+		idle := make(chan struct{})
+		close(idle)
+		return idle
+	}
+	return g.idle
+}
+
 // Client is the main Redis IPC client
 type Client struct {
 	opts      *options
@@ -191,7 +230,7 @@ type Client struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
-	asyncWg   sync.WaitGroup // tracks fire-and-forget goroutines
+	async     asyncGroup // tracks fire-and-forget goroutines
 	connected bool
 	connMu    sync.RWMutex
 	hashPubs  sync.Map // cached HashPublisher instances
@@ -371,14 +410,8 @@ func (c *Client) CloseWithTimeout(timeout time.Duration) error {
 
 	// Wait for fire-and-forget goroutines to complete before closing Redis,
 	// so async Set/Publish operations can finish their pipeline execution.
-	asyncDone := make(chan struct{})
-	go func() {
-		c.asyncWg.Wait()
-		close(asyncDone)
-	}()
-
 	select {
-	case <-asyncDone:
+	case <-c.async.wait():
 	case <-time.After(timeout):
 		c.opts.logger.Warn("async operations timeout during shutdown", "timeout", timeout)
 	}
@@ -742,9 +775,9 @@ func (c *Client) Publish(channel string, message interface{}, opts ...SetOption)
 	}
 
 	// Async: fire and forget
-	c.asyncWg.Add(1)
+	c.async.add()
 	go func() {
-		defer c.asyncWg.Done()
+		defer c.async.done()
 		if err := c.redis.Publish(context.Background(), channel, message).Err(); err != nil {
 			c.opts.logger.Error("async Publish failed", "channel", channel, "error", err)
 		}
@@ -769,9 +802,9 @@ func PublishTyped[T any](c *Client, channel string, message T, opts ...SetOption
 		return c.redis.Publish(c.Context(), channel, data).Err()
 	}
 
-	c.asyncWg.Add(1)
+	c.async.add()
 	go func() {
-		defer c.asyncWg.Done()
+		defer c.async.done()
 		if err := c.redis.Publish(context.Background(), channel, data).Err(); err != nil {
 			c.opts.logger.Error("async PublishTyped failed", "channel", channel, "error", err)
 		}
